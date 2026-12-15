@@ -8,6 +8,22 @@ spec:
       version: v1.33.0
     type: k8s
   dependsOn:
+  # provider-gcp v3 dropped the cluster-scoped v1beta1 kinds that
+  # configuration-gcp-database v0.11.1 composes; keep the v2 line. These must
+  # come before the configurations: up picks one version per package and the
+  # first constraint it meets wins.
+  - apiVersion: pkg.crossplane.io/v1
+    kind: Provider
+    package: xpkg.upbound.io/upbound/provider-gcp-compute
+    version: ~2.6.0
+  - apiVersion: pkg.crossplane.io/v1
+    kind: Provider
+    package: xpkg.upbound.io/upbound/provider-gcp-servicenetworking
+    version: ~2.6.0
+  - apiVersion: pkg.crossplane.io/v1
+    kind: Provider
+    package: xpkg.upbound.io/upbound/provider-gcp-sql
+    version: ~2.6.0
   - apiVersion: pkg.crossplane.io/v1
     kind: Configuration
     package: xpkg.upbound.io/upbound/configuration-aws-database

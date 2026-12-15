@@ -108,6 +108,7 @@ _items = [
                 }
             ]
             skipDelete: False
+            setupTimeoutSeconds: 1200
             timeoutSeconds: 4500
         }
     }
