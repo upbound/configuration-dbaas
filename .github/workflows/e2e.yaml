@@ -47,6 +47,10 @@ name: End to End Testing
 # label). Now the label only asks for a run that a reviewer approves.
 #
 # Repos without tests/e2etest-* pass this check trivially.
+#
+# PoC (configuration-dbaas): one job per e2e test, in parallel, each on its own
+# control plane, and one retry when a test fails with a known flake signature
+# (see "Run the e2e test"). Not synced from sa-up yet.
 
 on:
   # On pull_request the required check e2e passes with a notice; e2e itself
@@ -63,23 +67,65 @@ env:
   UP_VERSION: v0.56.0
 
 jobs:
+  # Lists the e2e tests, one matrix entry each. No secrets.
+  plan:
+    if: >-
+      github.event_name == 'merge_group'
+      || (github.event.action == 'labeled' && github.event.label.name == 'run-e2e-tests')
+    runs-on: ubuntu-24.04
+    outputs:
+      tests: ${{ steps.tests.outputs.tests }}
+      present: ${{ steps.tests.outputs.present }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.event.merge_group.head_sha }}
+          persist-credentials: false
+      # Only tests/e2etest-* run on the shared cloud control plane. Other test
+      # directories (composition tests, or provisioning suites that a repo runs
+      # elsewhere, e.g. on KIND) are never picked up here.
+      - name: Detect e2e tests
+        id: tests
+        run: |
+          shopt -s nullglob
+          dirs=(tests/e2etest-*)
+          if [ ${#dirs[@]} -eq 0 ]; then
+            echo "present=false" >> "$GITHUB_OUTPUT"
+            echo "tests=[]" >> "$GITHUB_OUTPUT"
+            echo "No tests/e2etest-* directories; nothing to run."
+            exit 0
+          fi
+          echo "present=true" >> "$GITHUB_OUTPUT"
+          printf '%s\n' "${dirs[@]}" \
+            | jq -Rnc '[inputs | {dir: ., id: (ltrimstr("tests/e2etest-"))}]' \
+            | sed 's/^/tests=/' >> "$GITHUB_OUTPUT"
+          echo "E2E tests: ${dirs[*]}"
+
   e2e:
     # Not "e2e": that required check is the report job below.
-    name: e2e-run
-    if: github.event_name == 'merge_group'
+    name: e2e-run (${{ matrix.test.id }})
+    needs: plan
+    if: github.event_name == 'merge_group' && needs.plan.outputs.present == 'true'
     environment: e2e
-    # Real clusters and databases: the slowest suites take about 90 minutes.
-    # Keep this below the merge queue's checkResponseTimeoutMinutes.
+    strategy: &e2e-matrix
+      # One failing test doesn't cancel the others: each result is useful.
+      fail-fast: false
+      matrix:
+        test: ${{ fromJSON(needs.plan.outputs.tests) }}
+    # One test (first attempt plus at most one retry). Keep this below the
+    # merge queue's checkResponseTimeoutMinutes.
     timeout-minutes: 180
     env: &e2e-env
       UP_API_TOKEN: ${{ secrets.UP_E2E_API_TOKEN }}
       UP_ORG: ${{ secrets.UP_E2E_ORG }}
       UP_GROUP: ${{ secrets.UP_E2E_GROUP }}
       UP_ROBOT_ID: ${{ secrets.UP_E2E_ROBOT_ID }}
-    # up test names the control planes <project>-uptest-<test>, so every run in
-    # this repo uses the same ones: run them one at a time.
+      TEST_DIR: ${{ matrix.test.dir }}
+    # Each test gets its own control plane name (see "Name the control plane"),
+    # so tests run in parallel; runs of the same test run one at a time.
     concurrency: &e2e-lock
-      group: e2e-control-plane
+      group: e2e-control-plane-${{ matrix.test.id }}
       cancel-in-progress: false
     runs-on: ubuntu-24.04
     steps: &e2e-steps
@@ -91,25 +137,7 @@ jobs:
           ref: ${{ github.event.merge_group.head_sha }}
           persist-credentials: false
 
-      # Only tests/e2etest-* run on the shared cloud control plane. Other test
-      # directories (composition tests, or provisioning suites that a repo runs
-      # elsewhere, e.g. on KIND) are never picked up here. Repos without e2e
-      # tests pass without doing anything.
-      - name: Detect e2e tests
-        id: tests
-        run: |
-          shopt -s nullglob
-          tests=(tests/e2etest-*)
-          if [ ${#tests[@]} -eq 0 ]; then
-            echo "present=false" >> "$GITHUB_OUTPUT"
-            echo "No tests/e2etest-* directories; nothing to run."
-            exit 0
-          fi
-          echo "present=true" >> "$GITHUB_OUTPUT"
-          echo "E2E tests: ${tests[*]}"
-
       - name: Require e2e credentials
-        if: steps.tests.outputs.present == 'true'
         run: |
           missing=""
           for v in UP_API_TOKEN UP_ORG UP_GROUP UP_ROBOT_ID; do
@@ -121,7 +149,6 @@ jobs:
           fi
 
       - name: Install and login with up
-        if: steps.tests.outputs.present == 'true'
         uses: upbound/action-up@2c4d9663b902087b0808b79fe2c7ec68424d87d8 # v1
         with:
           version: ${{ env.UP_VERSION }}
@@ -130,7 +157,6 @@ jobs:
 
       # doesn't work with plain token when pushing otherwise
       - name: Login to xpkg with robot
-        if: steps.tests.outputs.present == 'true'
         uses: docker/login-action@81c6f93d4bc991e510b342a00b419b3bb4efc5c6 # v4
         with:
           registry: xpkg.upbound.io
@@ -138,22 +164,31 @@ jobs:
           password: ${{ env.UP_API_TOKEN }}
 
       - name: Build project
-        if: steps.tests.outputs.present == 'true'
         run: up project build
 
       - name: Switch up context
         id: ctx
-        if: steps.tests.outputs.present == 'true'
         run: up ctx ${{ env.UP_ORG }}/upbound-gcp-us-central-1/${{ env.UP_GROUP }}
 
-      # up test names its control planes <project>-uptest-<test>. Runs are
-      # serialized per repo, so one that exists now was left behind by a
-      # cancelled run and would collide with this one: delete it and wait until
-      # it is gone. Fails the run if the control planes can't be listed.
+      # up test names a test's control plane <prefix>-<E2ETest name>, cut to 63
+      # characters; the default prefix <project>-uptest is the same for all of
+      # a repo's tests. A fixed-length prefix per test directory lets the
+      # parallel jobs find and delete their own control planes, and only those.
+      - name: Name the control plane
+        id: name
+        run: |
+          PROJECT=$(awk '/^metadata:/{m=1; next} m && /^  name:/{print $2; exit}' upbound.yaml)
+          [ -n "${PROJECT}" ] || { echo "::error::no metadata.name in upbound.yaml"; exit 1; }
+          hash=$(printf '%s' "${TEST_DIR}" | sha1sum | cut -c1-6)
+          echo "prefix=${PROJECT:0:40}-uptest-${hash}" >> "$GITHUB_OUTPUT"
+
+      # One that exists now was left behind by a cancelled run of this test and
+      # would collide with this one: delete it and wait until it is gone.
       - name: Delete leftover e2e control planes
-        if: steps.tests.outputs.present == 'true' && steps.ctx.outcome == 'success'
+        if: steps.ctx.outcome == 'success'
         env:
           CLEANUP: before
+          PREFIX: ${{ steps.name.outputs.prefix }}
         run: &delete-control-planes |
           # One script for both cleanup steps (YAML anchor). up ctp list ignores
           # --group and lists the group of the current up context, which the
@@ -165,14 +200,13 @@ jobs:
             if ${strict}; then echo "::error::$*"; exit 1; fi
             echo "::warning::$*"; exit 0
           }
-          PROJECT=$(awk '/^metadata:/{m=1; next} m && /^  name:/{print $2; exit}' upbound.yaml)
-          [ -n "${PROJECT}" ] || fail "no metadata.name in upbound.yaml"
+          [ -n "${PREFIX}" ] || fail "no control plane prefix"
           stale() {
             local out
             out=$(up ctp list --format json) || return 1
             # An empty group prints this text instead of JSON.
             [ "${out}" = "No control planes found" ] && return 0
-            jq -r --arg p "${PROJECT}-uptest-" '.[].metadata.name | select(startswith($p))' <<<"${out}"
+            jq -r --arg p "${PREFIX}-" '.[].metadata.name | select(startswith($p))' <<<"${out}"
           }
           names=$(stale) || fail "cannot list control planes"
           for c in ${names}; do
@@ -188,12 +222,66 @@ jobs:
           done
           fail "control planes still being deleted: ${names//$'\n'/ }"
 
-      - name: Run e2e tests
-        if: steps.tests.outputs.present == 'true'
+      # Retries once when the first attempt failed in a way that says nothing
+      # about the package (known bugs in up and chainsaw), and only if the
+      # first attempt left time for a second one. Any other failure fails the
+      # job right away.
+      - name: Run the e2e test
+        env:
+          PREFIX: ${{ steps.name.outputs.prefix }}
+          # Before the retry: up deletes its control plane asynchronously, and a
+          # retry on the same name would collide with it (upbound/up#1795).
+          DELETE_SCRIPT: *delete-control-planes
+          # A first attempt that took longer than this isn't retried: a retry
+          # wouldn't fit in timeout-minutes.
+          RETRY_WITHIN_MINUTES: 75
         run: |
-          shopt -s nullglob
-          tests=(tests/e2etest-*)
-          up test run "${tests[@]}" --e2e
+          set -uo pipefail
+          log=$(mktemp)
+          attempt() {
+            up test run "${TEST_DIR}" --e2e --control-plane-name-prefix "${PREFIX}" 2>&1 | tee "${log}"
+            return "${PIPESTATUS[0]}"
+          }
+          # Prints why a failed attempt is a known flake; nothing if it isn't.
+          flake() {
+            # upbound/up#1795: creating the control plane failed and up
+            # panicked in its cleanup (the create error is lost).
+            if grep -q 'panic: runtime error: invalid memory address' "${log}"; then
+              echo "up panicked after a failed control plane create (upbound/up#1795)"; return
+            fi
+            # The first apply ran before the API server served the new XRD.
+            if grep -qE 'failed to get restmapping: .*no matches for' "${log}"; then
+              echo "XRD not yet served when chainsaw applied the test resources"; return
+            fi
+            # kyverno/chainsaw#2802: a single failed read ends an assert early
+            # and reports a stale status. A real timeout takes timeoutSeconds.
+            local took limit
+            took=$(grep -oE -- '--- FAIL: chainsaw/apply \([0-9]+' "${log}" | grep -oE '[0-9]+$' | head -1)
+            limit=$(grep -rhoE 'timeoutSeconds[:=] *[0-9]+' "${TEST_DIR}" | grep -oE '[0-9]+$' | sort -n | tail -1)
+            if [ -n "${took}" ] && [ -n "${limit}" ] && grep -qE '^\s*\+status: \{\}' "${log}" \
+              && [ "${took}" -lt $((limit * 9 / 10)) ]; then
+              echo "chainsaw ended the assert after ${took}s of ${limit}s with a stale status (kyverno/chainsaw#2802)"; return
+            fi
+          }
+          summary() { echo "$*" >> "${GITHUB_STEP_SUMMARY}"; }
+          start=$(date +%s)
+          if attempt; then
+            summary "✅ \`${TEST_DIR}\` passed"; exit 0
+          fi
+          minutes=$(( ($(date +%s) - start) / 60 ))
+          reason=$(flake)
+          if [ -z "${reason}" ]; then
+            summary "❌ \`${TEST_DIR}\` failed after ${minutes} min (no known flake signature, not retried)"; exit 1
+          fi
+          if [ "${minutes}" -ge "${RETRY_WITHIN_MINUTES}" ]; then
+            summary "❌ \`${TEST_DIR}\` failed after ${minutes} min: ${reason}; too late to retry"; exit 1
+          fi
+          echo "::warning title=e2e retry (${TEST_DIR})::${reason}. Retrying once."
+          CLEANUP=before bash -c "$DELETE_SCRIPT" || exit 1
+          if attempt; then
+            summary "⚠️ \`${TEST_DIR}\` passed on the retry; first attempt: ${reason}"; exit 0
+          fi
+          summary "❌ \`${TEST_DIR}\` failed twice; first attempt: ${reason}"; exit 1
 
       # Also after a failed or cancelled run, so nothing is left behind. Best
       # effort: a cleanup problem only warns here.
@@ -201,19 +289,23 @@ jobs:
         if: always() && steps.ctx.outcome == 'success'
         env:
           CLEANUP: after
+          PREFIX: ${{ steps.name.outputs.prefix }}
         run: *delete-control-planes
 
   # The pre-merge run (see the header): e2e-run's steps in the environment
   # e2e-pr. The report job doesn't need it, so the check e2e never waits for an
   # approval.
   e2e-pr:
-    name: e2e-run (pre-merge)
+    name: e2e-run (pre-merge, ${{ matrix.test.id }})
+    needs: plan
     if: >-
       github.event_name == 'pull_request' && github.event.action == 'labeled'
       && github.event.label.name == 'run-e2e-tests'
       && github.event.sender.type != 'Bot'
       && github.event.pull_request.head.repo.full_name == github.repository
+      && needs.plan.outputs.present == 'true'
     environment: e2e-pr
+    strategy: *e2e-matrix
     timeout-minutes: 180
     env: *e2e-env
     concurrency: *e2e-lock
@@ -223,20 +315,23 @@ jobs:
   # The required check "e2e", on both events. Not the e2e job itself: its
   # control-plane concurrency group would hold a PR's check behind queued runs.
   # On a pull request it passes with a notice, without secrets, environment or
-  # checkout. In the merge queue it passes only if e2e-run succeeded.
+  # checkout. In the merge queue it passes only if every e2e-run succeeded (or
+  # the repo has no e2e tests).
   report:
     name: e2e
-    needs: e2e
+    needs: [plan, e2e]
     if: always()
     runs-on: ubuntu-24.04
     steps:
       - name: Report the e2e result
         env:
+          PRESENT: ${{ needs.plan.outputs.present }}
           RESULT: ${{ needs.e2e.result }}
         run: |
           if [ "${GITHUB_EVENT_NAME}" = pull_request ]; then
             echo "::notice::e2e runs in the merge queue, after the PR is approved and queued."
             exit 0
           fi
+          [ "${PRESENT}" = false ] && { echo "No e2e tests."; exit 0; }
           echo "e2e-run: ${RESULT}"
           [ "${RESULT}" = success ]
