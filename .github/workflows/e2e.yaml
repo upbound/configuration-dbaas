@@ -48,9 +48,9 @@ name: End to End Testing
 #
 # Repos without tests/e2etest-* pass this check trivially.
 #
-# PoC (configuration-dbaas): one job per e2e test, in parallel, each on its own
-# control plane, and one retry when a test fails with a known flake signature
-# (see "Run the e2e test"). Not synced from sa-up yet.
+# PoC (configuration-dbaas): one job per e2e test, in parallel (each test has
+# its own control plane), and one retry when a test fails with a known flake
+# signature (see "Run the e2e test"). Not synced from sa-up yet.
 
 on:
   # On pull_request the required check e2e passes with a notice; e2e itself
@@ -122,7 +122,7 @@ jobs:
       UP_GROUP: ${{ secrets.UP_E2E_GROUP }}
       UP_ROBOT_ID: ${{ secrets.UP_E2E_ROBOT_ID }}
       TEST_DIR: ${{ matrix.test.dir }}
-    # Each test gets its own control plane name (see "Name the control plane"),
+    # Each test has its own control plane (<project>-uptest-<E2ETest name>),
     # so tests run in parallel; runs of the same test run one at a time.
     concurrency: &e2e-lock
       group: e2e-control-plane-${{ matrix.test.id }}
@@ -170,57 +170,46 @@ jobs:
         id: ctx
         run: up ctx ${{ env.UP_ORG }}/upbound-gcp-us-central-1/${{ env.UP_GROUP }}
 
-      # up test names a test's control plane <prefix>-<E2ETest name>, cut to 63
-      # characters; the default prefix <project>-uptest is the same for all of
-      # a repo's tests. A fixed-length prefix per test directory lets the
-      # parallel jobs find and delete their own control planes, and only those.
-      - name: Name the control plane
-        id: name
-        run: |
+      # up test names a test's control plane <project>-uptest-<E2ETest name>.
+      # The names must stay as they are: cloud identities (e.g. Azure federated
+      # credentials) are bound to them. The parallel jobs can't tell which of
+      # those control planes is theirs, so before a run (and before a retry)
+      # this step only touches what no running job can own: control planes
+      # older than any job can run, and it waits for control planes being
+      # deleted (one with this test's name would collide, upbound/up#1795).
+      - name: Clear stale e2e control planes
+        if: steps.ctx.outcome == 'success'
+        run: &clear-control-planes |
+          # One script for this step and the retry (YAML anchor). up ctp list
+          # ignores --group and lists the group of the current up context,
+          # which the "Switch up context" step set to UP_GROUP.
+          set -euo pipefail
           PROJECT=$(awk '/^metadata:/{m=1; next} m && /^  name:/{print $2; exit}' upbound.yaml)
           [ -n "${PROJECT}" ] || { echo "::error::no metadata.name in upbound.yaml"; exit 1; }
-          hash=$(printf '%s' "${TEST_DIR}" | sha1sum | cut -c1-6)
-          echo "prefix=${PROJECT:0:40}-uptest-${hash}" >> "$GITHUB_OUTPUT"
-
-      # One that exists now was left behind by a cancelled run of this test and
-      # would collide with this one: delete it and wait until it is gone.
-      - name: Delete leftover e2e control planes
-        if: steps.ctx.outcome == 'success'
-        env:
-          CLEANUP: before
-          PREFIX: ${{ steps.name.outputs.prefix }}
-        run: &delete-control-planes |
-          # One script for both cleanup steps (YAML anchor). up ctp list ignores
-          # --group and lists the group of the current up context, which the
-          # "Switch up context" step set to UP_GROUP.
-          set -euo pipefail
-          strict=true
-          [ "${CLEANUP}" = after ] && strict=false
-          fail() {
-            if ${strict}; then echo "::error::$*"; exit 1; fi
-            echo "::warning::$*"; exit 0
-          }
-          [ -n "${PREFIX}" ] || fail "no control plane prefix"
-          stale() {
+          list() {
             local out
             out=$(up ctp list --format json) || return 1
             # An empty group prints this text instead of JSON.
-            [ "${out}" = "No control planes found" ] && return 0
-            jq -r --arg p "${PREFIX}-" '.[].metadata.name | select(startswith($p))' <<<"${out}"
+            [ "${out}" = "No control planes found" ] && out='[]'
+            jq -c --arg p "${PROJECT}-uptest-" '[.[] | select(.metadata.name | startswith($p))]' <<<"${out}"
           }
-          names=$(stale) || fail "cannot list control planes"
-          for c in ${names}; do
-            echo "Deleting control plane ${c}"
+          # Older than timeout-minutes: left behind by a cancelled run.
+          cutoff=$(date -u -d '-4 hours' +%Y-%m-%dT%H:%M:%SZ)
+          stale=$(list | jq -r --arg c "${cutoff}" '.[] | select(.metadata.deletionTimestamp == null and .metadata.creationTimestamp < $c) | .metadata.name') \
+            || { echo "::error::cannot list control planes"; exit 1; }
+          for c in ${stale}; do
+            echo "Deleting stale control plane ${c}"
             up ctp delete "${c}" || echo "::warning::cannot delete ${c}"
           done
-          ${strict} || exit 0
-          # Before a run: wait until they are gone, or up test would collide.
-          for _ in $(seq 1 60); do
-            names=$(stale) || fail "cannot list control planes"
-            [ -z "${names}" ] && exit 0
+          for _ in $(seq 1 90); do
+            deleting=$(list | jq -r '.[] | select(.metadata.deletionTimestamp != null) | .metadata.name') \
+              || { echo "::error::cannot list control planes"; exit 1; }
+            [ -z "${deleting}" ] && exit 0
+            echo "Waiting for control planes being deleted: ${deleting//$'\n'/ }"
             sleep 10
           done
-          fail "control planes still being deleted: ${names//$'\n'/ }"
+          echo "::error::control planes still being deleted after 15 min: ${deleting//$'\n'/ }"
+          exit 1
 
       # Retries once when the first attempt failed in a way that says nothing
       # about the package (known bugs in up and chainsaw), and only if the
@@ -228,10 +217,9 @@ jobs:
       # job right away.
       - name: Run the e2e test
         env:
-          PREFIX: ${{ steps.name.outputs.prefix }}
           # Before the retry: up deletes its control plane asynchronously, and a
           # retry on the same name would collide with it (upbound/up#1795).
-          DELETE_SCRIPT: *delete-control-planes
+          CLEAR_SCRIPT: *clear-control-planes
           # A first attempt that took longer than this isn't retried: a retry
           # wouldn't fit in timeout-minutes.
           RETRY_WITHIN_MINUTES: 75
@@ -239,7 +227,7 @@ jobs:
           set -uo pipefail
           log=$(mktemp)
           attempt() {
-            up test run "${TEST_DIR}" --e2e --control-plane-name-prefix "${PREFIX}" 2>&1 | tee "${log}"
+            up test run "${TEST_DIR}" --e2e 2>&1 | tee "${log}"
             return "${PIPESTATUS[0]}"
           }
           # Prints why a failed attempt is a known flake; nothing if it isn't.
@@ -277,20 +265,51 @@ jobs:
             summary "❌ \`${TEST_DIR}\` failed after ${minutes} min: ${reason}; too late to retry"; exit 1
           fi
           echo "::warning title=e2e retry (${TEST_DIR})::${reason}. Retrying once."
-          CLEANUP=before bash -c "$DELETE_SCRIPT" || exit 1
+          bash -c "${CLEAR_SCRIPT}" || exit 1
           if attempt; then
             summary "⚠️ \`${TEST_DIR}\` passed on the retry; first attempt: ${reason}"; exit 0
           fi
           summary "❌ \`${TEST_DIR}\` failed twice; first attempt: ${reason}"; exit 1
 
-      # Also after a failed or cancelled run, so nothing is left behind. Best
-      # effort: a cleanup problem only warns here.
+  # After all tests, also failed or cancelled ones: delete this repo's e2e
+  # control planes, so nothing is left running. up tears down each test's
+  # control plane itself; this catches what a cancelled or crashed run left.
+  # Best effort: a cleanup problem only warns. Not for pre-merge runs (it
+  # would need its own approval); "Clear stale e2e control planes" catches
+  # those later.
+  cleanup:
+    name: e2e-cleanup
+    needs: [plan, e2e]
+    if: always() && github.event_name == 'merge_group' && needs.plan.outputs.present == 'true'
+    environment: e2e
+    runs-on: ubuntu-24.04
+    env:
+      UP_API_TOKEN: ${{ secrets.UP_E2E_API_TOKEN }}
+      UP_ORG: ${{ secrets.UP_E2E_ORG }}
+      UP_GROUP: ${{ secrets.UP_E2E_GROUP }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.event.merge_group.head_sha }}
+          persist-credentials: false
+      - name: Install and login with up
+        uses: upbound/action-up@2c4d9663b902087b0808b79fe2c7ec68424d87d8 # v1
+        with:
+          version: ${{ env.UP_VERSION }}
+          api-token: ${{ env.UP_API_TOKEN }}
+          organization: ${{ env.UP_ORG }}
       - name: Delete e2e control planes
-        if: always() && steps.ctx.outcome == 'success'
-        env:
-          CLEANUP: after
-          PREFIX: ${{ steps.name.outputs.prefix }}
-        run: *delete-control-planes
+        run: |
+          set -uo pipefail
+          up ctx "${UP_ORG}/upbound-gcp-us-central-1/${UP_GROUP}" || { echo "::warning::cannot switch up context"; exit 0; }
+          PROJECT=$(awk '/^metadata:/{m=1; next} m && /^  name:/{print $2; exit}' upbound.yaml)
+          out=$(up ctp list --format json) || { echo "::warning::cannot list control planes"; exit 0; }
+          [ "${out}" = "No control planes found" ] && exit 0
+          for c in $(jq -r --arg p "${PROJECT}-uptest-" '.[].metadata.name | select(startswith($p))' <<<"${out}"); do
+            echo "Deleting control plane ${c}"
+            up ctp delete "${c}" || echo "::warning::cannot delete ${c}"
+          done
 
   # The pre-merge run (see the header): e2e-run's steps in the environment
   # e2e-pr. The report job doesn't need it, so the check e2e never waits for an
