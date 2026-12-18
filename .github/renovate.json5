@@ -5,13 +5,20 @@
     'helpers:pinGitHubActionDigests',
     ':semanticCommits',
   ],
+  // The Mend Renovate app's org default is Silent (mode=silent): Renovate scans
+  // but opens no PRs or Dependency Dashboard until someone approves updates in
+  // the Mend portal. Repo config overrides it (same as the functions config).
+  mode: 'full',
   rebaseWhen: 'auto',
   rebaseLabel: 'rebase',
-  prConcurrentLimit: 5,
+  // Every automerge runs real e2e in the merge queue, and e2e runs one at a time
+  // per repo. Start slow across ~36 repos; raise once the backlog has drained.
+  prConcurrentLimit: 2,
+  prHourlyLimit: 1,
   autoApprove: true,
   automerge: true,
   automergeType: 'pr',
-  baseBranches: [
+  baseBranchPatterns: [
     'main',
   ],
   // e2e runs in the merge queue for every PR (no run-e2e-tests label any more).
@@ -19,12 +26,13 @@
     'automated',
   ],
   ignorePaths: [
-    // Renovate defaults minus '**/examples/**' and '**/tests/**' (so pep621 pins under tests/ are watched)
+    // Renovate defaults minus '**/examples/**', '**/tests/**' and '**/test/**',
+    // so the pins in tests/ are watched (Python tests keep their code in
+    // tests/<name>/test/).
     '**/node_modules/**',
     '**/bower_components/**',
     '**/vendor/**',
     '**/__tests__/**',
-    '**/test/**',
     '**/__fixtures__/**',
     // Synced from upbound/sa-up (gitops/shared-files). Renovate bumps them there;
     // bumping them here too gets overwritten (and looks like a downgrade) on the next sync.
@@ -35,9 +43,50 @@
     '.github/workflows/yamllint.yaml',
   ],
   crossplane: {
-    fileMatch: ['(^|/)examples/.*\\.ya?ml$']
+    managerFilePatterns: ['/(^|/)examples/.*\\.ya?ml$/'],
   },
   packageRules: [
+    {
+      // Every update waits 3 days after its release, so a compromised version is
+      // more likely to be caught upstream first. Security fixes are not delayed:
+      // Renovate force-applies vulnerabilityAlerts, which has no minimumReleaseAge.
+      matchUpdateTypes: [
+        'major',
+        'minor',
+        'patch',
+        'pin',
+        'digest',
+        'pinDigest',
+      ],
+      minimumReleaseAge: '3 days',
+    },
+    {
+      // No release date: digests and Crossplane packages (xpkg.upbound.io
+      // publishes none). With the default (timestamp-required) they would wait
+      // forever; let them through when the date is unknown.
+      matchUpdateTypes: [
+        'digest',
+        'pinDigest',
+      ],
+      minimumReleaseAgeBehaviour: 'timestamp-optional',
+    },
+    {
+      matchManagers: [
+        'crossplane',
+        'custom.regex',
+      ],
+      minimumReleaseAgeBehaviour: 'timestamp-optional',
+    },
+    {
+      // Major updates (Helm charts, actions, packages) can change behaviour that
+      // e2e only partly covers: they still run e2e but wait for a human review.
+      // Security fixes merge themselves even when major (vulnerabilityAlerts).
+      matchUpdateTypes: [
+        'major',
+      ],
+      autoApprove: false,
+      automerge: false,
+    },
     {
       // Repo-specific workflows only; the synced ones are ignored above.
       matchFileNames: [
@@ -46,15 +95,44 @@
       groupName: 'github-actions dependencies',
     },
     {
+      // One PR for all upbound.yaml updates (Renovate keeps majors in their own
+      // PR). up and Crossplane select one version per package, so moving a
+      // provider family or a configuration chain to a new major only builds
+      // when every dependency moves in the same PR.
+      // The packages the e2e tests install go in the same PR: a test installs
+      // them next to the project's own dependencies, so they move together.
       matchFileNames: [
         'upbound.yaml',
+        'tests/e2etest-*/**',
       ],
       groupName: 'crossplane dependencies',
     },
     {
+      // The Crossplane version the e2e tests run on gets its own PR, so a UXP
+      // release that breaks the tests doesn't hold back the package updates.
+      // A package that needs a newer Crossplane (configuration-aws-network
+      // >= v2.1 needs 2.1) goes green once this PR has merged.
+      matchManagers: ['custom.regex'],
+      matchDepNames: ['crossplane'],
+      matchFileNames: ['tests/e2etest-*/**'],
+      groupName: 'e2e crossplane version',
+    },
+    {
+      // Keep the constraint style when bumping: ~2.6.0 -> ~2.7.0 (providers and
+      // functions float within a minor), v1.2.0 -> v1.3.0 (configurations exact).
+      matchManagers: ['custom.regex'],
+      matchFileNames: ['upbound.yaml'],
+      rangeStrategy: 'replace',
+    },
+    {
+      // Example manifests only: their PRs wait for a tick in the Dependency
+      // Dashboard instead of opening by themselves, so they don't take the
+      // prConcurrentLimit slots that the upbound.yaml dependency updates need
+      // (in the canary, stale examples PRs held both slots).
       matchManagers: ['crossplane'],
       matchFileNames: ['examples/**'],
-      groupName: 'examples'
+      groupName: 'examples',
+      dependencyDashboardApproval: true,
     },
     {
       // poetry supersedes pep621 for a pyproject.toml without a pep621 lockfile
@@ -73,21 +151,59 @@
   customManagers: [
     {
       customType: 'regex',
-      description: 'Bump providers/functions/configurations in upbound.yaml',
-      fileMatch: [
-        'upbound.yaml',
+      description: 'Bump providers/functions/configurations in upbound.yaml dependsOn',
+      // Matches each dependsOn entry's package and version lines. Only versions of
+      // the form [~][v]X.Y[.Z]: bare majors (v2) and ranges (>=v0.0.0) are left
+      // alone. The v is optional because Renovate writes ~vX.Y.Z back as ~X.Y.Z.
+      managerFilePatterns: [
+        '/(^|/)upbound\\.yaml$/',
       ],
       matchStrings: [
-        '#\\s*renovate:\\s*datasource=(?<datasource>[^\\s]+)\\s+depName=(?<depName>[^\\s]+)\\s*\\n\\s*version:\\s*"(?<currentValue>[^"]+)"',
+        '(?:package|provider|function|configuration):\\s*(?<depName>xpkg\\.upbound\\.io/[^\\s]+)\\s*\\n\\s*version:\\s*[\'"]?(?<currentValue>~?v?\\d+\\.\\d+(?:\\.\\d+)?)[\'"]?\\s*\\n',
       ],
-      datasourceTemplate: '{{{datasource}}}',
-      depNameTemplate: '{{{depName}}}',
+      datasourceTemplate: 'docker',
+      // npm versioning understands ~ ranges; semver versioning rejects ~v2.6.
+      versioningTemplate: 'npm',
+    },
+    {
+      customType: 'regex',
+      description: 'Bump packages the e2e tests install (extraResources/initResources)',
+      // "xpkg.upbound.io/<org>/<name>:vX.Y.Z" in KCL or Python e2e tests.
+      managerFilePatterns: [
+        '/^tests/e2etest-[^/]+/.*\\.(k|py)$/',
+      ],
+      matchStrings: [
+        '"(?<depName>xpkg\\.upbound\\.io/[a-z0-9._/-]+):(?<currentValue>v?\\d+\\.\\d+\\.\\d+)"',
+      ],
+      datasourceTemplate: 'docker',
+      versioningTemplate: 'npm',
+    },
+    {
+      customType: 'regex',
+      description: 'Bump the Crossplane (UXP) version the e2e tests run on',
+      // crossplane.version = "2.1.4-up.2" (KCL) / Crossplane(version="2.1.4-up.2")
+      // (Python). The -up.N suffix only occurs in UXP versions.
+      // Source: the repository Spaces itself lists to decide which versions a
+      // control plane may use (upbound/spaces xpversionconfigmap reconciler:
+      // <registry>/crossplane, tags matching X.Y.Z-up.N; the v-prefixed tags
+      // aren't offered). Spaces also caps the minor (currently 2.5), so a new
+      // minor can show up here before the Space accepts it: its e2e then fails.
+      managerFilePatterns: [
+        '/^tests/e2etest-[^/]+/.*\\.(k|py)$/',
+      ],
+      matchStrings: [
+        'version\\s*[:=]\\s*"(?<currentValue>\\d+\\.\\d+\\.\\d+-up\\.\\d+)"',
+      ],
+      datasourceTemplate: 'docker',
+      depNameTemplate: 'crossplane',
+      packageNameTemplate: 'xpkg.upbound.io/spaces-artifacts/crossplane',
+      versioningTemplate: 'regex:^(?<major>\\d+)\\.(?<minor>\\d+)\\.(?<patch>\\d+)-up\\.(?<build>\\d+)$',
     },
     {
       customType: 'regex',
       description: 'Bump Helm chart versions embedded in the Python composition functions',
-      fileMatch: [
-        '^functions/.*\\.py$',
+      managerFilePatterns: [
+        '/^functions/.*\\.py$/',
       ],
       matchStrings: [
         '#\\s*renovate:\\s*datasource=(?<datasource>[^\\s]+)\\s+depName=(?<depName>[^\\s]+)\\s+registryUrl=(?<registryUrl>[^\\s]+)\\s*\\n\\s*"version":\\s*"(?<currentValue>[^"]+)"',
@@ -97,6 +213,23 @@
       registryUrlTemplate: '{{{registryUrl}}}',
     },
   ],
+  // Security fixes: for a dependency with a published advisory (OSV data),
+  // Renovate opens a PR right away, without the 3-day wait.
+  osvVulnerabilityAlerts: true,
+  vulnerabilityAlerts: {
+    // One PR for all open advisories in a repo: e2e runs one at a time per repo,
+    // so fewer PRs land faster.
+    groupName: 'security fixes',
+    labels: [
+      'automated',
+      'security',
+    ],
+    // Explicit, although the top level sets them: Renovate force-applies this
+    // block to security updates, so no rule can override them.
+    autoApprove: true,
+    automerge: true,
+    automergeType: 'pr',
+  },
   "git-submodules": {
      "enabled": true
   }
